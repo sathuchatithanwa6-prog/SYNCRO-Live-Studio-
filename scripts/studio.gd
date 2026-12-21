@@ -77,6 +77,7 @@ func _build_ui() -> void:
 	_add_heading(side, "CREATE PART")
 	for item in [["Block","box"],["Sphere","sphere"],["Cylinder","cylinder"],["Capsule","capsule"],["Plane","plane"],["Cone","cone"],["Torus","torus"],["Tree","tree"],["Building","building"],["Spawn","spawn"]]:
 		_add_button(side, "+  " + item[0], _add_object.bind(item[1]))
+	_add_button(side, "+  Terrain Patch", _add_object.bind("terrain"))
 	_add_heading(side, "OBJECT HIERARCHY")
 	object_list = ItemList.new()
 	object_list.custom_minimum_size.y = 145
@@ -236,7 +237,37 @@ func _make_mesh(kind: String) -> Mesh:
 			tree.top_radius = 0.0
 			tree.bottom_radius = 0.5
 			return tree
+		"terrain":
+			return _make_terrain_mesh()
 	return BoxMesh.new()
+
+func _make_terrain_mesh() -> ArrayMesh:
+	var surface := SurfaceTool.new()
+	surface.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var resolution := 32
+	var extent := 12.0
+	for z in range(resolution):
+		for x in range(resolution):
+			var x0 := -extent + (float(x) / resolution) * extent * 2.0
+			var x1 := -extent + (float(x + 1) / resolution) * extent * 2.0
+			var z0 := -extent + (float(z) / resolution) * extent * 2.0
+			var z1 := -extent + (float(z + 1) / resolution) * extent * 2.0
+			var a := _terrain_point(x0, z0)
+			var b := _terrain_point(x1, z0)
+			var d := _terrain_point(x1, z1)
+			var e := _terrain_point(x0, z1)
+			surface.add_vertex(a)
+			surface.add_vertex(e)
+			surface.add_vertex(b)
+			surface.add_vertex(b)
+			surface.add_vertex(e)
+			surface.add_vertex(d)
+	surface.generate_normals()
+	return surface.commit()
+
+func _terrain_point(x: float, z: float) -> Vector3:
+	var height := sin(x * 0.34) * cos(z * 0.29) * 0.65 + sin((x + z) * 0.17) * 0.22
+	return Vector3(x, height, z)
 
 func _default_position(kind: String) -> Vector3:
 	if kind == "plane": return Vector3(0,-0.15,0)
@@ -425,6 +456,8 @@ func _add_pick_collision(node: MeshInstance3D, kind: String) -> void:
 			var shape := SphereShape3D.new()
 			shape.radius = 1.0
 			collision.shape = shape
+		"terrain":
+			collision.shape = node.mesh.create_trimesh_shape()
 		"plane":
 			var shape := BoxShape3D.new()
 			shape.size = Vector3(24.0, 0.12, 24.0)
