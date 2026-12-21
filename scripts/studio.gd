@@ -7,6 +7,7 @@ const MODEL_EXT := ".syncromodel"
 const COLORS := [Color("#8aa66b"), Color("#d8a36e"), Color("#6e9fc8"), Color("#bd86c9"), Color("#e0c65c"), Color("#e5e8ed"), Color("#343b49"), Color("#d66e72")]
 
 var viewport: SubViewport
+var viewport_container: SubViewportContainer
 var world_root: Node3D
 var camera: Camera3D
 var map_name_input: LineEdit
@@ -23,6 +24,10 @@ var distance := 16.0
 var drag := false
 var last_pointer := Vector2.ZERO
 var touch_points: Dictionary = {}
+var touch_moved: Dictionary = {}
+var pointer_moved := false
+var undo_stack: Array[Dictionary] = []
+var redo_stack: Array[Dictionary] = []
 var pinch_distance := 0.0
 
 func _ready() -> void:
@@ -123,7 +128,10 @@ func _build_ui() -> void:
 	hint.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	toolbar.add_child(hint)
+	_add_toolbar_button(toolbar, "Undo", _undo)
+	_add_toolbar_button(toolbar, "Redo", _redo)
 	var view_container := SubViewportContainer.new()
+	viewport_container = view_container
 	view_container.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	view_container.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	view_container.stretch = true
@@ -133,6 +141,7 @@ func _build_ui() -> void:
 	viewport = SubViewport.new()
 	viewport.size = Vector2i(1000, 700)
 	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	viewport.physics_object_picking = true
 	view_container.add_child(viewport)
 	status_label = Label.new()
 	status_label.text = "Ready"
@@ -200,8 +209,12 @@ func _new_map() -> void:
 	distance = 16.0
 	_update_camera()
 	map_objects.clear()
+	undo_stack.clear()
+	redo_stack.clear()
 	selected = null
 	_add_object("plane")
+	undo_stack.clear()
+	redo_stack.clear()
 	_refresh_object_list()
 	status_label.text = "New map created"
 
@@ -232,6 +245,7 @@ func _default_position(kind: String) -> Vector3:
 
 func _add_object(kind: String) -> void:
 	if world_root == null: return
+	_record_history()
 	var node := MeshInstance3D.new()
 	node.mesh = _make_mesh(kind)
 	node.name = kind.capitalize() + "_" + str(map_objects.size()+1)
@@ -248,6 +262,7 @@ func _add_object(kind: String) -> void:
 	mat.roughness = 0.82
 	node.material_override = mat
 	world_root.add_child(node)
+	_add_pick_collision(node, kind)
 	map_objects.append(_serialize(node, kind))
 	_select_node(node)
 	_refresh_object_list()
@@ -289,6 +304,7 @@ func _select_node(node: MeshInstance3D) -> void:
 
 func _duplicate_selected() -> void:
 	if not is_instance_valid(selected): return
+	_record_history()
 	var copy := selected.duplicate() as MeshInstance3D
 	copy.name = selected.name + "_Copy"
 	copy.set_meta("syncro_type", str(selected.get_meta("syncro_type","box")))
@@ -300,6 +316,7 @@ func _duplicate_selected() -> void:
 
 func _delete_selected() -> void:
 	if not is_instance_valid(selected): return
+	_record_history()
 	var old := selected
 	selected = null
 	old.queue_free()
@@ -314,6 +331,7 @@ func _rename_selected() -> void:
 	if not is_instance_valid(selected): return
 	var value := rename_input.text.strip_edges()
 	if value.is_empty(): return
+	_record_history()
 	selected.name = value
 	_sync_objects()
 	_refresh_object_list()
@@ -321,6 +339,7 @@ func _rename_selected() -> void:
 
 func _on_color_selected(index: int) -> void:
 	if not is_instance_valid(selected): return
+	_record_history()
 	var mat := StandardMaterial3D.new()
 	mat.albedo_color = COLORS[index]
 	mat.roughness = 0.82
@@ -329,6 +348,7 @@ func _on_color_selected(index: int) -> void:
 
 func _transform(mode: String, amount: Vector3) -> void:
 	if not is_instance_valid(selected): return
+	_record_history()
 	match mode:
 		"move": selected.position += amount
 		"rotate": selected.rotation_degrees += amount
@@ -377,7 +397,44 @@ func _create_from_data(data: Dictionary) -> MeshInstance3D:
 	mat.albedo_color = Color(str(data.get("color","#d8a36e")))
 	node.material_override = mat
 	world_root.add_child(node)
+	_add_pick_collision(node, kind)
 	return node
+
+func _add_pick_collision(node: MeshInstance3D, kind: String) -> void:
+	var body := StaticBody3D.new()
+	body.name = "PickBody"
+	body.collision_layer = 1
+	body.collision_mask = 0
+	var collision := CollisionShape3D.new()
+	match kind:
+		"sphere":
+			var shape := SphereShape3D.new()
+			shape.radius = 0.6
+			collision.shape = shape
+		"capsule":
+			var shape := CapsuleShape3D.new()
+			shape.radius = 0.5
+			shape.height = 2.0
+			collision.shape = shape
+		"cylinder", "cone", "spawn", "tree":
+			var shape := CylinderShape3D.new()
+			shape.radius = 0.6
+			shape.height = 1.5
+			collision.shape = shape
+		"torus":
+			var shape := SphereShape3D.new()
+			shape.radius = 1.0
+			collision.shape = shape
+		"plane":
+			var shape := BoxShape3D.new()
+			shape.size = Vector3(24.0, 0.12, 24.0)
+			collision.shape = shape
+		_:
+			var shape := BoxShape3D.new()
+			shape.size = Vector3.ONE
+			collision.shape = shape
+	body.add_child(collision)
+	node.add_child(body)
 
 func _save_model() -> void:
 	if not is_instance_valid(selected): status_label.text = "Select a part first"; return
@@ -471,17 +528,31 @@ func _update_camera() -> void:
 func _on_view_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
 		if event.button_index == MOUSE_BUTTON_LEFT:
-			drag = event.pressed
-			last_pointer = event.position
+			if event.pressed:
+				drag = true
+				pointer_moved = false
+				last_pointer = event.position
+			else:
+				if drag and not pointer_moved:
+					_pick_object(event.position)
+				drag = false
 		elif event.pressed and event.button_index == MOUSE_BUTTON_WHEEL_UP: _zoom(-1.0)
 		elif event.pressed and event.button_index == MOUSE_BUTTON_WHEEL_DOWN: _zoom(1.0)
 	elif event is InputEventMouseMotion and drag:
 		var delta: Vector2 = event.position-last_pointer
 		last_pointer = event.position
-		_orbit(delta)
+		if delta.length() > 4.0:
+			pointer_moved = true
+			_orbit(delta)
 	elif event is InputEventScreenTouch:
-		if event.pressed: touch_points[event.index] = event.position
-		else: touch_points.erase(event.index)
+		if event.pressed:
+			touch_points[event.index] = event.position
+			touch_moved[event.index] = false
+		else:
+			if not bool(touch_moved.get(event.index, false)):
+				_pick_object(event.position)
+			touch_points.erase(event.index)
+			touch_moved.erase(event.index)
 		if touch_points.size() == 1:
 			last_pointer = event.position
 			pinch_distance = 0.0
@@ -490,13 +561,83 @@ func _on_view_input(event: InputEvent) -> void:
 			pinch_distance = points[0].distance_to(points[1])
 	elif event is InputEventScreenDrag:
 		if touch_points.size() == 1:
-			_orbit(event.relative)
+			if event.relative.length() > 4.0:
+				touch_moved[event.index] = true
+				_orbit(event.relative)
 		elif touch_points.size() >= 2:
+			touch_moved[event.index] = true
 			touch_points[event.index] = event.position
 			var points := touch_points.values()
 			var current: float = (points[0] as Vector2).distance_to(points[1] as Vector2)
 			if pinch_distance > 0.0: _zoom((pinch_distance-current)*0.025)
 			pinch_distance = current
+
+func _pick_object(pointer: Vector2) -> void:
+	if not is_instance_valid(camera) or not is_instance_valid(viewport_container):
+		return
+	var view_size := viewport_container.size
+	if view_size.x <= 0.0 or view_size.y <= 0.0:
+		return
+	var viewport_pointer := pointer * Vector2(viewport.size) / view_size
+	var origin := camera.project_ray_origin(viewport_pointer)
+	var direction := camera.project_ray_normal(viewport_pointer)
+	var query := PhysicsRayQueryParameters3D.create(origin, origin + direction * 1000.0)
+	query.collision_mask = 1
+	var hit := viewport.get_world_3d().direct_space_state.intersect_ray(query)
+	if hit.is_empty():
+		return
+	var body := hit.get("collider") as Node
+	if is_instance_valid(body) and body.get_parent() is MeshInstance3D:
+		_select_node(body.get_parent() as MeshInstance3D)
+
+func _record_history() -> void:
+	var snapshot_objects: Array[Dictionary] = []
+	var selected_index := -1
+	var nodes := _get_mesh_nodes()
+	for i in nodes.size():
+		snapshot_objects.append(_serialize(nodes[i]))
+		if nodes[i] == selected:
+			selected_index = i
+	undo_stack.append({"objects": snapshot_objects, "selected": selected_index})
+	if undo_stack.size() > 50:
+		undo_stack.pop_front()
+	redo_stack.clear()
+
+func _undo() -> void:
+	_apply_history(undo_stack, redo_stack, "Undo")
+
+func _redo() -> void:
+	_apply_history(redo_stack, undo_stack, "Redo")
+
+func _apply_history(source: Array[Dictionary], destination: Array[Dictionary], label: String) -> void:
+	if source.is_empty():
+		status_label.text = "ไม่มีรายการให้ " + label
+		return
+	var current_objects: Array[Dictionary] = []
+	var current_selected := -1
+	var current_nodes := _get_mesh_nodes()
+	for i in current_nodes.size():
+		current_objects.append(_serialize(current_nodes[i]))
+		if current_nodes[i] == selected:
+			current_selected = i
+	destination.append({"objects": current_objects, "selected": current_selected})
+	var snapshot: Dictionary = source.pop_back()
+	for node in _get_mesh_nodes():
+		world_root.remove_child(node)
+		node.queue_free()
+	map_objects.clear()
+	for item in snapshot.get("objects", []):
+		if item is Dictionary:
+			_create_from_data(item)
+	var restored_nodes := _get_mesh_nodes()
+	var selected_index := int(snapshot.get("selected", -1))
+	if selected_index >= 0 and selected_index < restored_nodes.size():
+		_select_node(restored_nodes[selected_index])
+	else:
+		selected = null
+		selection_label.text = "ยังไม่ได้เลือกชิ้นส่วน"
+	_sync_objects()
+	status_label.text = label + " สำเร็จ"
 
 func _orbit(delta: Vector2) -> void:
 	yaw -= delta.x*0.008
